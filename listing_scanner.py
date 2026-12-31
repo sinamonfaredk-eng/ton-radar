@@ -1,54 +1,57 @@
 
-import feedparser
 import re
-from urllib.parse import urlparse
+from datetime import datetime, timezone
+
+import requests
 
 from config import REQUEST_TIMEOUT
 
 
-RSS_SOURCES = [
-    "https://www.binance.com/en/support/announcement/rss",
-    "https://www.bybit.com/en-US/rss/announcement",
-    "https://www.okx.com/feeds/announcements",
+BYBIT_API = "https://api.bybit.com/v5/announcements/index"
+
+LISTING_TERMS = [
+    "will list",
+    "new listing",
+    "now listed",
+    "spot trading",
+    "trading will start",
+    "available for trading",
+    "listing announcement",
 ]
 
-KEYWORDS = [
-    "ton listing",
+TON_TERMS = [
     "ton network",
-    "ton ecosystem",
-    "ton token",
     "the open network",
+    "toncoin",
+    "ton blockchain",
+    "ton chain",
     "jetton",
-    "new listing",
-    "will list",
-    "listing announcement",
-    "trading will start",
 ]
+
+
+def contains_term(text, terms):
+    text = text.lower()
+
+    return any(
+        term in text
+        for term in terms
+    )
 
 
 def is_ton_listing_related(text):
     text = text.lower()
 
-    ton_terms = [
-        "ton",
-        "toncoin",
-        "the open network",
-        "jetton",
-    ]
-
-    listing_terms = [
-        "listing",
-        "list",
-        "trading",
-        "launch",
-        "deposit",
-        "withdrawal",
-    ]
-
-    return (
-        any(term in text for term in ton_terms)
-        and any(term in text for term in listing_terms)
+    has_ton_reference = contains_term(
+        text,
+        TON_TERMS
     )
+
+    has_listing_reference = contains_term(
+        text,
+        LISTING_TERMS
+    )
+
+    return has_ton_reference and has_listing_reference
 
 
 def extract_symbol(text):
@@ -67,51 +70,88 @@ def extract_symbol(text):
     return None
 
 
-def scan_listing_feed(url):
-    feed = feedparser.parse(url)
+def fetch_bybit_announcements():
+    response = requests.get(
+        BYBIT_API,
+        params={
+            "locale": "en-US",
+            "page": 1,
+            "limit": 50,
+        },
+        timeout=REQUEST_TIMEOUT
+    )
 
-    results = []
+    response.raise_for_status()
 
-    for entry in feed.entries:
-        title = entry.get("title", "")
-        summary = entry.get("summary", "")
-        content = f"{title} {summary}"
+    data = response.json()
+
+    if data.get("retCode") != 0:
+        raise RuntimeError(
+            "Bybit API error: "
+            + str(data.get("retMsg"))
+        )
+
+    result = data.get("result", {})
+
+    return result.get("list", [])
+
+
+def scan_bybit_listings():
+    announcements = fetch_bybit_announcements()
+
+    projects = []
+
+    for item in announcements:
+        title = item.get("title", "")
+        description = item.get("description", "")
+
+        content = f"{title} {description}"
 
         if not is_ton_listing_related(content):
             continue
 
         symbol = extract_symbol(title)
 
-        results.append({
+        timestamp = item.get("dateTimestamp")
+
+        published = ""
+
+        if timestamp:
+            published = datetime.fromtimestamp(
+                timestamp / 1000,
+                tz=timezone.utc
+            ).isoformat()
+
+        projects.append({
             "project_name": title,
             "token_symbol": symbol or "UNKNOWN",
             "contract_address": None,
             "website": "",
             "telegram": "",
-            "source": urlparse(url).netloc,
-            "listing_exchange": urlparse(url).netloc,
-            "launch_date": entry.get("published", ""),
+            "source": "Bybit Official Announcements",
+            "listing_exchange": "Bybit",
+            "launch_date": published,
             "status": "unverified_listing",
             "risk_flags": [
-                "Listing announcement requires official verification"
+                "Official exchange announcement detected",
+                "TON project association needs verification"
             ],
-            "article_url": entry.get("link", ""),
-            "description": summary,
+            "article_url": item.get("url", ""),
+            "description": description,
         })
 
-    return results
+    return projects
 
 
 def scan_all_listings():
-    all_results = []
     errors = {}
 
-    for url in RSS_SOURCES:
-        try:
-            results = scan_listing_feed(url)
-            all_results.extend(results)
+    try:
+        projects = scan_bybit_listings()
 
-        except Exception as error:
-            errors[url] = str(error)
+        return projects, errors
 
-    return all_results, errors
+    except Exception as error:
+        errors["Bybit"] = str(error)
+
+        return [], errors
