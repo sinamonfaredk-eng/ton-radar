@@ -1,25 +1,23 @@
 
+import os
 import requests
-from config import BOT_TOKEN, CHAT_ID, REQUEST_TIMEOUT
+
+from config import BOT_TOKEN, REQUEST_TIMEOUT
 
 
-TELEGRAM_API = (
-    f"https://api.telegram.org/bot{BOT_TOKEN}"
-)
+CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+
+TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 
 def send_message(message):
-    if not BOT_TOKEN or not CHAT_ID:
+    if not BOT_TOKEN or not CHANNEL_ID:
         print("Telegram credentials are missing.")
         return False
 
-    # Private chat only: reject channel/group destinations
-    if not str(CHAT_ID).lstrip("-").isdigit():
-        print("Invalid private chat ID.")
-        return False
-
-    if str(CHAT_ID).startswith("-"):
-        print("Group/channel delivery is disabled.")
+    # Only allow private Telegram channel IDs
+    if not CHANNEL_ID.startswith("-100"):
+        print("Invalid private channel ID.")
         return False
 
     url = f"{TELEGRAM_API}/sendMessage"
@@ -28,15 +26,23 @@ def send_message(message):
         response = requests.post(
             url,
             json={
-                "chat_id": CHAT_ID,
-                "text": message,
+                "chat_id": CHANNEL_ID,
+                "text": message[:4000],
                 "disable_web_page_preview": True
             },
             timeout=REQUEST_TIMEOUT
         )
 
         response.raise_for_status()
-        return response.json().get("ok", False)
+
+        result = response.json()
+
+        if not result.get("ok"):
+            print("Telegram rejected the message:", result)
+            return False
+
+        print("Telegram channel message sent.")
+        return True
 
     except requests.RequestException as error:
         print("Telegram error:", error)
@@ -60,15 +66,18 @@ def send_project_alert(project):
     warnings = project.get("warnings", [])
 
     message = (
-        "🚀 TON RADAR | PROJECT ALERT\n\n"
+        "🚀 TON RADAR | NEW ALERT\n\n"
         f"Project: {name}\n"
         f"Token: {symbol}\n"
         f"Status: {status}\n\n"
-        f"Credibility: {credibility}/100\n"
-        f"Risk: {risk}/100 ({risk_level})\n\n"
+        f"Information score: {credibility}/100\n"
+        f"Risk score: {risk}/100 ({risk_level})\n\n"
         f"Source: {source}\n"
         f"Contract: {contract}\n"
     )
+
+    if project.get("article_url"):
+        message += f"\n🔗 Announcement: {project['article_url']}\n"
 
     if flags:
         message += "\n⚠️ Risk flags:\n"
@@ -81,7 +90,7 @@ def send_project_alert(project):
             message += f"• {warning}\n"
 
     message += (
-        "\n⚠️ Automated preliminary analysis. "
+        "\n⚠️ Preliminary automated analysis. "
         "Not financial advice."
     )
 
