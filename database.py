@@ -14,6 +14,7 @@ def init_database():
         conn.execute("""
             CREATE TABLE IF NOT EXISTS projects (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_key TEXT UNIQUE,
                 project_name TEXT,
                 token_symbol TEXT,
                 network TEXT DEFAULT 'TON',
@@ -21,16 +22,53 @@ def init_database():
                 website TEXT,
                 telegram TEXT,
                 source TEXT,
+                source_url TEXT,
                 launch_date TEXT,
                 listing_exchange TEXT,
+                description TEXT,
+                mintable TEXT,
+                total_supply TEXT,
                 status TEXT DEFAULT 'discovered',
                 credibility_score INTEGER DEFAULT 0,
                 risk_score INTEGER DEFAULT 0,
                 risk_flags TEXT,
+                warnings TEXT,
                 first_seen TEXT DEFAULT CURRENT_TIMESTAMP,
                 last_checked TEXT DEFAULT CURRENT_TIMESTAMP,
                 last_notified TEXT
             )
+        """)
+
+        existing_columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(projects)"
+            ).fetchall()
+        }
+
+        new_columns = {
+            "project_key": "TEXT",
+            "source_url": "TEXT",
+            "description": "TEXT",
+            "mintable": "TEXT",
+            "total_supply": "TEXT",
+            "credibility_score": "INTEGER DEFAULT 0",
+            "risk_score": "INTEGER DEFAULT 0",
+            "risk_flags": "TEXT",
+            "warnings": "TEXT",
+        }
+
+        for column, definition in new_columns.items():
+            if column not in existing_columns:
+                conn.execute(
+                    f"ALTER TABLE projects ADD COLUMN "
+                    f"{column} {definition}"
+                )
+
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_projects_project_key
+            ON projects(project_key)
         """)
 
         conn.execute("""
@@ -44,10 +82,34 @@ def init_database():
         """)
 
 
+def make_project_key(project):
+    address = project.get("contract_address")
+
+    if address:
+        return "contract:" + address.strip().lower()
+
+    source_url = project.get("article_url") or project.get("source_url")
+
+    if source_url:
+        return "listing:" + source_url.strip().lower()
+
+    source = project.get("source", "unknown")
+    name = project.get("project_name", "unknown")
+    date = project.get("launch_date", "")
+
+    return f"other:{source}:{name}:{date}".lower()
+
+
 def save_project(project):
+    project_key = make_project_key(project)
+
+    flags = project.get("risk_flags") or []
+    warnings = project.get("warnings") or []
+
     with get_connection() as conn:
-        conn.execute("""
+        cursor = conn.execute("""
             INSERT OR IGNORE INTO projects (
+                project_key,
                 project_name,
                 token_symbol,
                 network,
@@ -55,23 +117,44 @@ def save_project(project):
                 website,
                 telegram,
                 source,
+                source_url,
                 launch_date,
                 listing_exchange,
-                status
+                description,
+                mintable,
+                total_supply,
+                status,
+                credibility_score,
+                risk_score,
+                risk_flags,
+                warnings
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
+            project_key,
             project.get("project_name"),
             project.get("token_symbol"),
-            "TON",
+            project.get("network", "TON"),
             project.get("contract_address"),
             project.get("website"),
             project.get("telegram"),
             project.get("source"),
+            project.get("article_url") or project.get("source_url"),
             project.get("launch_date"),
             project.get("listing_exchange"),
-            project.get("status", "discovered")
+            project.get("description"),
+            str(project.get("mintable"))
+            if project.get("mintable") is not None else None,
+            str(project.get("total_supply"))
+            if project.get("total_supply") is not None else None,
+            project.get("status", "discovered"),
+            project.get("credibility_score", 0),
+            project.get("risk_score", 0),
+            " | ".join(map(str, flags)),
+            " | ".join(map(str, warnings)),
         ))
+
+        return cursor.rowcount > 0
 
 
 def get_project_count():
@@ -89,9 +172,13 @@ def get_all_projects():
         ).fetchall()
 
 
-def update_project(project_id, credibility_score=None,
-                   risk_score=None, status=None, risk_flags=None):
-
+def update_project(
+    project_id,
+    credibility_score=None,
+    risk_score=None,
+    status=None,
+    risk_flags=None
+):
     updates = []
     values = []
 
@@ -109,7 +196,7 @@ def update_project(project_id, credibility_score=None,
 
     if risk_flags is not None:
         updates.append("risk_flags = ?")
-        values.append(risk_flags)
+        values.append(" | ".join(map(str, risk_flags)))
 
     if not updates:
         return
