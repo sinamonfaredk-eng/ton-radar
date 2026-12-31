@@ -219,6 +219,16 @@ def mark_notified(project_id):
             WHERE id = ?
         """, (project_id,))
 
+def get_unnotified_projects(limit=100):
+    with get_connection() as conn:
+        return conn.execute("""
+            SELECT *
+            FROM projects
+            WHERE last_notified IS NULL
+            ORDER BY first_seen ASC
+            LIMIT ?
+        """, (limit,)).fetchall()
+
 
 def save_scan_history(source, projects_found, errors=None):
     with get_connection() as conn:
