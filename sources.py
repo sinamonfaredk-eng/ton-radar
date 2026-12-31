@@ -21,72 +21,88 @@ def get_json(url, params=None, headers=None):
     return response.json()
 
 
-def normalize_toncenter_token(token, metadata):
-    address = token.get("address")
-
-    if not address:
-        return None
-
-    meta = metadata.get(address, {})
-    token_info = meta.get("token_info", [])
-
-    info = token_info[0] if token_info else {}
-    
-    risk_flags = []
-
-    if info.get("is_scam") is True:
-        risk_flags.append("TON Center marks token as scam")
-
-    if token.get("mintable") is True:
-        risk_flags.append("Token is mintable")
-
-    return {
-        "project_name": info.get("name", "Unknown"),
-        "token_symbol": info.get("symbol", "UNKNOWN"),
-        "contract_address": address,
-        "website": "",
-        "telegram": "",
-        "source": "TON Center",
-        "status": "discovered",
-        "risk_flags": risk_flags,
-        "description": info.get("description", ""),
-        "mintable": token.get("mintable"),
-        "total_supply": token.get("total_supply"),
-    }
-
-
-def fetch_toncenter_jettons(limit=100, offset=0):
-    url = f"{TONCENTER_BASE}/jetton/masters"
-
+def get_headers():
     headers = {}
 
     if TONCENTER_API_KEY:
         headers["X-API-Key"] = TONCENTER_API_KEY
 
-    params = {
-        "limit": limit,
-        "offset": offset
-    }
+    return headers
 
-    data = get_json(
-        url,
-        params=params,
-        headers=headers
+
+def fetch_toncenter_jettons(limit=100, offset=0):
+    masters_data = get_json(
+        f"{TONCENTER_BASE}/jetton/masters",
+        params={
+            "limit": limit,
+            "offset": offset
+        },
+        headers=get_headers()
     )
 
-    tokens = data.get("jetton_masters", [])
-    metadata = data.get("metadata", {})
+    masters = masters_data.get("jetton_masters", [])
+
+    if not masters:
+        return []
+
+    addresses = [
+        token["address"]
+        for token in masters
+        if token.get("address")
+    ]
+
+    metadata = {}
+
+    if addresses:
+        metadata = get_json(
+            f"{TONCENTER_BASE}/metadata",
+            params=[
+                ("address", address)
+                for address in addresses
+            ],
+            headers=get_headers()
+        )
 
     projects = []
 
-    for token in tokens:
-        project = normalize_toncenter_token(
-            token,
-            metadata
-        )
+    for token in masters:
+        address = token.get("address")
 
-        if project:
-            projects.append(project)
+        if not address:
+            continue
+
+        token_metadata = metadata.get(address, {})
+        token_info_list = token_metadata.get("token_info", [])
+
+        info = {}
+
+        for item in token_info_list:
+            if item.get("type") == "jetton_masters":
+                info = item
+                break
+
+        flags = []
+
+        if info.get("is_scam") is True:
+            flags.append("TON Center marks token as scam")
+
+        if token.get("mintable") is True:
+            flags.append("Token has minting capability")
+
+        projects.append({
+            "project_name": info.get("name") or "Unknown",
+            "token_symbol": info.get("symbol") or "UNKNOWN",
+            "contract_address": address,
+            "website": "",
+            "telegram": "",
+            "source": "TON Center",
+            "status": "discovered",
+            "risk_flags": flags,
+            "description": info.get("description", ""),
+            "mintable": token.get("mintable"),
+            "total_supply": token.get("total_supply"),
+            "is_scam": info.get("is_scam", False),
+        })
 
     return projects
 
@@ -94,38 +110,32 @@ def fetch_toncenter_jettons(limit=100, offset=0):
 def normalize_stonfi_asset(asset):
     address = (
         asset.get("contractAddress")
-        or asset.get("address")
         or asset.get("contract_address")
+        or asset.get("address")
     )
 
     if not address:
         return None
 
-    name = (
-        asset.get("displayName")
-        or asset.get("name")
-        or asset.get("symbol")
-        or "Unknown"
-    )
-
-    symbol = asset.get("symbol", "UNKNOWN")
-
     return {
-        "project_name": name,
-        "token_symbol": symbol,
+        "project_name": (
+            asset.get("displayName")
+            or asset.get("name")
+            or "Unknown"
+        ),
+        "token_symbol": asset.get("symbol") or "UNKNOWN",
         "contract_address": address,
         "website": "",
         "telegram": "",
         "source": "STON.fi",
         "status": "discovered",
         "risk_flags": [],
+        "description": asset.get("description", ""),
     }
 
 
 def fetch_stonfi_assets():
-    url = f"{STONFI_BASE}/assets"
-
-    data = get_json(url)
+    data = get_json(f"{STONFI_BASE}/assets")
 
     if isinstance(data, list):
         assets = data
@@ -137,6 +147,7 @@ def fetch_stonfi_assets():
             or data.get("data")
             or []
         )
+
     else:
         assets = []
 
