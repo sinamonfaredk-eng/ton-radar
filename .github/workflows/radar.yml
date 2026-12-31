@@ -43,7 +43,7 @@ jobs:
       - name: Run TON Radar
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           TONCENTER_API_KEY: ${{ secrets.TONCENTER_API_KEY }}
           TONAPI_TOKEN: ${{ secrets.TONAPI_TOKEN }}
         run: python ton_radar.py
