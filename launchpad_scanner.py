@@ -247,8 +247,9 @@ if not pool_address:
                     jetton_stack[0]
                 )
 
-                if not jetton_address:
-                    continue
+               if not jetton_address:
+    print("Pool skipped: jetton address not decoded:", pool_address)
+    continue
 
                 timeline = run_get_method(
                     pool_address,
