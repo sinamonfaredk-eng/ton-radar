@@ -1,126 +1,135 @@
-
-import base64
 import os
 import time
+import json
+import base64
+import logging
 import requests
 
 from datetime import datetime, timezone
 from tonsdk.boc import Cell
 
 
-ROOT_CONTRACT = (
-    "EQBlXgjjZvEjZr0acefeymEq2j53muFkENYjuVdCLHtaX-Kd"
-)
+# =========================
+# CONFIG
+# =========================
 
-TONCENTER_API = "https://toncenter.com/api/v2"
+ROOT_ADDRESS = "EQBlXgjjZvEjZr0acefeymEq2j53muFkENYjuVdCLHtaX-Kd"
+
+TONCENTER_API_KEY = os.getenv("TONCENTER_API_KEY", "").strip()
+
+TONCENTER_V2 = "https://toncenter.com/api/v2"
 TONCENTER_V3 = "https://toncenter.com/api/v3"
 
-API_KEY = os.getenv("TONCENTER_API_KEY", "").strip()
+REQUEST_TIMEOUT = 25
+REQUEST_INTERVAL = 1.15
+MAX_RETRIES = 5
 
-TIMEOUT = 25
-MAX_POOLS_PER_SCAN = 30
-REQUEST_INTERVAL = 1.3
+# 100 یعنی تمام استخرهای فعال، تا سقف 100 مورد
+MAX_ACTIVE_POOLS_PER_SCAN = 100
 
-_last_api_request = 0
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
+
+session = requests.Session()
+
+HEADERS = {}
+if TONCENTER_API_KEY:
+    HEADERS["X-API-Key"] = TONCENTER_API_KEY
+
+_last_request_time = 0.0
 
 
-def headers():
-    result = {}
+# =========================
+# RATE LIMIT + HTTP
+# =========================
 
-    if API_KEY:
-        result["X-API-Key"] = API_KEY
+def request_with_retry(method, url, **kwargs):
+    global _last_request_time
 
-    return result
+    kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+    kwargs.setdefault("headers", HEADERS)
 
+    for attempt in range(MAX_RETRIES):
+        elapsed = time.monotonic() - _last_request_time
+        if elapsed < REQUEST_INTERVAL:
+            time.sleep(REQUEST_INTERVAL - elapsed)
 
-def run_get_method(address, method, stack=None):
-    global _last_api_request
+        try:
+            response = session.request(method, url, **kwargs)
+            _last_request_time = time.monotonic()
 
-    for attempt in range(5):
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After")
 
-        elapsed = time.monotonic() - _last_api_request
-        wait_time = max(0, REQUEST_INTERVAL - elapsed)
+                try:
+                    wait_time = float(retry_after)
+                except (TypeError, ValueError):
+                    wait_time = min(5 * (2 ** attempt), 60)
 
-        if wait_time:
+                logging.warning(
+                    "Rate limit 429. Waiting %.1f seconds.",
+                    wait_time
+                )
+                time.sleep(wait_time)
+                continue
+
+            if response.status_code in (500, 502, 503, 504):
+                wait_time = min(3 * (2 ** attempt), 30)
+                logging.warning(
+                    "Server error %s. Waiting %s seconds.",
+                    response.status_code,
+                    wait_time
+                )
+                time.sleep(wait_time)
+                continue
+
+            response.raise_for_status()
+            return response
+
+        except requests.RequestException as exc:
+            if attempt == MAX_RETRIES - 1:
+                raise
+
+            wait_time = min(3 * (2 ** attempt), 30)
+            logging.warning(
+                "Request error: %s | retry in %s seconds",
+                exc,
+                wait_time
+            )
             time.sleep(wait_time)
 
-        _last_api_request = time.monotonic()
-
-        response = requests.post(
-            f"{TONCENTER_API}/runGetMethod",
-            json={
-                "address": address,
-                "method": method,
-                "stack": stack or [],
-            },
-            headers=headers(),
-            timeout=TIMEOUT,
-        )
-
-        if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-
-            try:
-                delay = float(retry_after)
-            except (TypeError, ValueError):
-                delay = 2 ** (attempt + 1)
-
-            print(f"Rate limited. Waiting {delay} seconds...")
-            time.sleep(delay)
-            continue
-
-        response.raise_for_status()
-
-        data = response.json()
-
-        if not data.get("ok"):
-            raise RuntimeError(
-                f"{method} failed: {data.get('error', data)}"
-            )
-
-        result = data.get("result", {})
-
-        if result.get("exit_code") != 0:
-            raise RuntimeError(
-                f"{method} exit code: {result.get('exit_code')}"
-            )
-
-        return result.get("stack", [])
-
-    raise RuntimeError(
-        f"{method} failed after 5 attempts"
-    )
+    raise RuntimeError("Request failed after maximum retries.")
 
 
-def stack_value(item):
+# =========================
+# TON STACK PARSING
+# =========================
 
+def stack_item_value(item):
     if isinstance(item, dict):
         return item.get("value", item.get("bytes"))
 
     if isinstance(item, (list, tuple)) and len(item) >= 2:
-        value = item[1]
+        return item[1]
 
-        if isinstance(value, dict):
-            return value.get("bytes", value.get("value"))
-
-        return value
-
-    raise ValueError(
-        f"Unknown TON stack format: {repr(item)}"
-    )
+    return item
 
 
 def stack_number(item):
+    value = stack_item_value(item)
 
-    value = stack_value(item)
+    if isinstance(value, dict):
+        value = value.get("value", value.get("bytes"))
 
     if isinstance(value, int):
         return value
 
-    value = str(value)
+    if value is None:
+        return 0
 
-    if value.startswith("-0x"):
-        return -int(value[3:], 16)
+    value = str(value).strip()
 
     if value.startswith("0x"):
         return int(value, 16)
@@ -129,8 +138,12 @@ def stack_number(item):
 
 
 def stack_address(item):
+    item_type = None
 
-    value = stack_value(item)
+    if isinstance(item, (list, tuple)) and len(item) >= 2:
+        item_type = str(item[0]).lower()
+
+    value = stack_item_value(item)
 
     if isinstance(value, dict):
         value = value.get("bytes") or value.get("value")
@@ -138,75 +151,263 @@ def stack_address(item):
     if not value:
         return None
 
-    cell = Cell.one_from_boc(
-        base64.b64decode(value)
-    )
+    # اگر مقدار از قبل آدرس متنی باشد
+    if isinstance(value, str) and (
+        value.startswith("EQ") or value.startswith("UQ")
+        or value.startswith("0:")
+    ):
+        return value
 
-    address = cell.begin_parse().read_msg_addr()
+    try:
+        boc = base64.b64decode(value)
+        cell = Cell.one_from_boc(boc)
+        address = cell.begin_parse().read_msg_addr()
 
-    if address is None:
+        if address is None:
+            return None
+
+        return address.to_string(
+            is_user_friendly=True,
+            is_url_safe=True,
+            is_bounceable=True
+        )
+
+    except Exception as exc:
+        logging.warning(
+            "Could not decode address from stack item (%s): %s",
+            item_type,
+            exc
+        )
         return None
-
-    return address.to_string(
-        is_user_friendly=True,
-        is_url_safe=True,
-        is_bounceable=True,
-        is_test_only=False,
-    )
 
 
 def timestamp_to_iso(timestamp):
-
     if not timestamp:
         return None
 
-    return datetime.fromtimestamp(
-        timestamp,
-        timezone.utc
-    ).isoformat()
-
-
-def get_jetton_metadata(address):
-
     try:
-        response = requests.get(
-            f"{TONCENTER_V3}/metadata",
-            params={"address": address},
-            headers=headers(),
-            timeout=TIMEOUT,
+        return datetime.fromtimestamp(
+            int(timestamp),
+            tz=timezone.utc
+        ).isoformat()
+    except (ValueError, TypeError, OSError):
+        return None
+
+
+# =========================
+# TON CENTER GET METHOD
+# =========================
+
+def run_get_method(address, method, stack=None):
+    url = f"{TONCENTER_V2}/runGetMethod"
+
+    payload = {
+        "address": address,
+        "method": method,
+        "stack": stack or []
+    }
+
+    response = request_with_retry(
+        "POST",
+        url,
+        json=payload
+    )
+
+    data = response.json()
+
+    if not data.get("ok", True):
+        raise RuntimeError(
+            f"TON Center returned an error for {method}: {data}"
         )
 
-        response.raise_for_status()
+    if "stack" not in data:
+        raise RuntimeError(
+            f"No stack returned for {method}: {data}"
+        )
 
-        data = response.json()
+    return data["stack"]
 
-        token_data = data.get(address, {})
 
-        if not token_data and isinstance(data, dict):
-            for value in data.values():
-                if isinstance(value, dict) and value.get("token_info"):
-                    token_data = value
+# =========================
+# ROOT CONTRACT
+# =========================
+
+def get_launchpad_counts():
+    stack = run_get_method(
+        ROOT_ADDRESS,
+        "get_launchpad_data"
+    )
+
+    if len(stack) < 2:
+        raise RuntimeError(
+            "Unexpected get_launchpad_data response."
+        )
+
+    total_pools = stack_number(stack[0])
+    active_pools = stack_number(stack[1])
+
+    return total_pools, active_pools
+
+
+def get_active_pool(index):
+    stack = run_get_method(
+        ROOT_ADDRESS,
+        "get_active_launchpool_data",
+        [["num", hex(index)]]
+    )
+
+    if len(stack) < 2:
+        raise RuntimeError(
+            f"Unexpected active pool response at index {index}"
+        )
+
+    pool_address = stack_address(stack[0])
+    created_at = stack_number(stack[1])
+
+    if not pool_address:
+        raise RuntimeError(
+            f"Could not decode pool address at index {index}"
+        )
+
+    return {
+        "pool_address": pool_address,
+        "created_at": created_at
+    }
+
+
+# =========================
+# LAUNCHPOOL CONTRACT DATA
+# =========================
+
+def get_pool_jetton(pool_address):
+    stack = run_get_method(
+        pool_address,
+        "get_jetton_data"
+    )
+
+    if not stack:
+        return None
+
+    return stack_address(stack[0])
+
+
+def get_pool_timeline(pool_address):
+    stack = run_get_method(
+        pool_address,
+        "get_timeline_data"
+    )
+
+    if len(stack) < 3:
+        return {
+            "presale_start": 0,
+            "presale_end": 0,
+            "claim_start": 0
+        }
+
+    return {
+        "presale_start": stack_number(stack[0]),
+        "presale_end": stack_number(stack[1]),
+        "claim_start": stack_number(stack[2])
+    }
+
+
+def get_pool_state(pool_address):
+    stack = run_get_method(
+        pool_address,
+        "get_launchpool_state"
+    )
+
+    if not stack:
+        return None
+
+    return {
+        "state": stack_number(stack[0]),
+        "presale_jettons": (
+            stack_number(stack[1]) if len(stack) > 1 else 0
+        ),
+        "jettons_left": (
+            stack_number(stack[2]) if len(stack) > 2 else 0
+        ),
+        "listing_jettons": (
+            stack_number(stack[3]) if len(stack) > 3 else 0
+        ),
+        "contributors": (
+            stack_number(stack[4]) if len(stack) > 4 else 0
+        ),
+        "total_contributions": (
+            stack_number(stack[5]) if len(stack) > 5 else 0
+        )
+    }
+
+
+# =========================
+# JETTON METADATA
+# =========================
+
+def get_jetton_metadata_batch(jetton_addresses):
+    """
+    دریافت گروهی متادیتای توکن‌ها از TON Center API v3.
+    به‌جای یک درخواست جداگانه برای هر توکن، همه آدرس‌ها
+    در یک درخواست ارسال می‌شوند.
+    """
+
+    addresses = list(dict.fromkeys(
+        address for address in jetton_addresses if address
+    ))
+
+    if not addresses:
+        return {}
+
+    url = f"{TONCENTER_V3}/metadata"
+
+    response = request_with_retry(
+        "GET",
+        url,
+        params=[("address", address) for address in addresses]
+    )
+
+    data = response.json()
+    result = {}
+
+    for address in addresses:
+        item = data.get(address)
+
+        # بعضی پاسخ‌ها ممکن است کلید آدرس را با قالب دیگری برگردانند
+        if item is None:
+            for key, value in data.items():
+                if key.lower() == address.lower():
+                    item = value
                     break
 
-        token_info = token_data.get("token_info", [])
+        if not isinstance(item, dict):
+            continue
 
-        for item in token_info:
+        token_info = item.get("token_info", [])
 
-            if item.get("type") == "jetton_masters":
+        if not token_info:
+            continue
 
-                return {
-                    "name": item.get("name"),
-                    "symbol": item.get("symbol"),
-                    "description": item.get("description"),
-                }
+        token = token_info[0]
 
-    except Exception as error:
-        print("Metadata error:", error)
+        result[address] = {
+            "name": token.get("name") or "Unknown",
+            "symbol": token.get("symbol") or "UNKNOWN",
+            "description": token.get("description") or "",
+            "image": token.get("image") or "",
+            "is_scam": token.get("is_scam"),
+            "is_nsfw": token.get("is_nsfw"),
+            "metadata_valid": token.get("valid")
+        }
 
-    return {}
+    return result
 
 
-def get_pool_status(state, presale_start, presale_end, now):
+# =========================
+# PRESALE STATUS
+# =========================
+
+def get_pool_status(state, presale_start, presale_end):
+    now = int(time.time())
 
     if state == 3:
         return "cancelled"
@@ -214,210 +415,218 @@ def get_pool_status(state, presale_start, presale_end, now):
     if state == 2:
         return "finished"
 
-    if presale_start and presale_start > now:
-        return "presale_upcoming"
+    if state == 0:
+        if presale_start and presale_start > now:
+            return "presale_upcoming"
 
-    if presale_end and presale_end < now:
-        return "presale_ended"
+        if presale_end and presale_end < now:
+            return "initial_expired_not_started"
+
+        return "initial_pending"
 
     if state == 1:
+        if presale_start and presale_start > now:
+            return "started_before_scheduled_time"
+
+        if presale_end and presale_end < now:
+            return "presale_ended_claim_pending"
+
         return "presale_active"
 
-    return "initial"
+    return "unknown_state"
 
+
+# =========================
+# MAIN SCANNER
+# =========================
 
 def fetch_toninu_launchpads():
+    logging.info("Starting TON INU active launchpool scan...")
+
+    total_pools, active_pools = get_launchpad_counts()
+
+    logging.info("Total launchpools: %s", total_pools)
+    logging.info("Active launchpools: %s", active_pools)
+
+    scan_count = min(
+        active_pools,
+        MAX_ACTIVE_POOLS_PER_SCAN
+    )
+
+    logging.info(
+        "Scanning %s active launchpools.",
+        scan_count
+    )
 
     projects = []
+    jetton_addresses = []
 
-    now = int(time.time())
-
-    print("Connecting to TON INU Launchpad...")
-    print("Root contract:", ROOT_CONTRACT)
-
-    try:
-
-        root_stack = run_get_method(
-            ROOT_CONTRACT,
-            "get_launchpad_data"
-        )
-
-        print("Root raw stack:", repr(root_stack))
-
-        if len(root_stack) < 2:
-            raise RuntimeError(
-                "Unexpected root contract response"
-            )
-
-        total_pools = stack_number(root_stack[0])
-        active_pools = stack_number(root_stack[1])
-
-        print("Total launchpools:", total_pools)
-        print("Active launchpools:", active_pools)
-
-    except Exception as error:
-
-        print("Root contract error:", error)
-        return projects
-
-    if total_pools <= 0:
-        print("No launchpools found.")
-        return projects
-
-    start_index = max(
-        0,
-        total_pools - MAX_POOLS_PER_SCAN
-    )
-
-    print(
-        f"Scanning indexes {start_index} to {total_pools - 1}"
-    )
-
-    for index in range(
-        total_pools - 1,
-        start_index - 1,
-        -1
-    ):
-
-        print(f"\nChecking pool index: {index}")
-
+    for index in range(scan_count):
         try:
+            active_data = get_active_pool(index)
+            pool_address = active_data["pool_address"]
 
-            pool_stack = run_get_method(
-                ROOT_CONTRACT,
-                "get_launchpool_data",
-                [["num", str(index)]]
+            logging.info(
+                "[%s/%s] Checking pool %s",
+                index + 1,
+                scan_count,
+                pool_address
             )
 
-            if index == total_pools - 1:
-                print(
-                    "DEBUG first pool raw stack:",
-                    repr(pool_stack)
-                )
+            jetton_address = get_pool_jetton(pool_address)
 
-            if len(pool_stack) < 3:
-                print("Pool skipped: incomplete response")
-                continue
+            timeline = get_pool_timeline(pool_address)
+            state_data = get_pool_state(pool_address)
 
-            pool_address = stack_address(pool_stack[0])
-            owner_address = stack_address(pool_stack[1])
-            created_at = stack_number(pool_stack[2])
-
-            print("Pool address:", pool_address)
-            print("Created at:", timestamp_to_iso(created_at))
-
-            if not pool_address:
-                print("Pool skipped: address unavailable")
-                continue
-
-            jetton_stack = run_get_method(
-                pool_address,
-                "get_jetton_data"
-            )
-
-            if len(jetton_stack) < 1:
-                print("Pool skipped: no jetton data")
-                continue
-
-            jetton_address = stack_address(jetton_stack[0])
-
-            if not jetton_address:
-                print("Pool skipped: jetton address unavailable")
-                continue
-
-            timeline = run_get_method(
-                pool_address,
-                "get_timeline_data"
-            )
-
-            if len(timeline) < 3:
-                print("Pool skipped: incomplete timeline")
-                continue
-
-            presale_start = stack_number(timeline[0])
-            presale_end = stack_number(timeline[1])
-            claim_start = stack_number(timeline[2])
-
-            state_stack = run_get_method(
-                pool_address,
-                "get_launchpool_state"
-            )
-
-            if len(state_stack) < 1:
-                print("Pool skipped: state unavailable")
-                continue
-
-            state = stack_number(state_stack[0])
+            if not state_data:
+                raise RuntimeError("Could not read launchpool state.")
 
             status = get_pool_status(
-                state,
-                presale_start,
-                presale_end,
-                now
+                state_data["state"],
+                timeline["presale_start"],
+                timeline["presale_end"]
             )
 
-            metadata = get_jetton_metadata(jetton_address)
-
-            project_name = metadata.get("name") or "Unknown"
-            symbol = metadata.get("symbol") or "UNKNOWN"
-
             project = {
-                "project_name": project_name,
-                "token_symbol": symbol,
-                "contract_address": jetton_address,
-                "launchpool_address": pool_address,
-                "owner_address": owner_address,
+                "project_key": f"toninu:{pool_address}",
+                "source": "TON_INU_LAUNCHPAD",
+                "name": "Unknown",
+                "symbol": "UNKNOWN",
 
-                "source": "TON INU Launchpad",
-                "source_url": f"https://tonviewer.com/{pool_address}",
+                "pool_address": pool_address,
+                "jetton_address": jetton_address,
 
-                "website": "",
-                "telegram": "",
-                "description": metadata.get("description") or "",
+                # زمان ثبت استخر با زمان شروع پیش‌فروش یکی نیست
+                "pool_created_at": timestamp_to_iso(
+                    active_data["created_at"]
+                ),
 
+                "presale_start": timestamp_to_iso(
+                    timeline["presale_start"]
+                ),
+                "presale_end": timestamp_to_iso(
+                    timeline["presale_end"]
+                ),
+                "claim_start": timestamp_to_iso(
+                    timeline["claim_start"]
+                ),
+
+                "state_code": state_data["state"],
                 "status": status,
-                "contract_state": state,
 
-                "created_at": created_at,
-                "created_at_utc": timestamp_to_iso(created_at),
+                "presale_jettons": state_data["presale_jettons"],
+                "jettons_left": state_data["jettons_left"],
+                "listing_jettons": state_data["listing_jettons"],
+                "contributors": state_data["contributors"],
+                "total_contributions": state_data["total_contributions"],
 
-                "presale_start": presale_start,
-                "presale_start_utc": timestamp_to_iso(presale_start),
-
-                "presale_end": presale_end,
-                "presale_end_utc": timestamp_to_iso(presale_end),
-
-                "claim_start": claim_start,
-                "claim_start_utc": timestamp_to_iso(claim_start),
-
-                "risk_flags": [],
+                "is_scam": None,
+                "is_nsfw": None,
+                "metadata_valid": None,
+                "description": "",
+                "image": ""
             }
 
             projects.append(project)
 
-            print(
-                f"FOUND: {project_name} ({symbol}) | {status}"
+            if jetton_address:
+                jetton_addresses.append(jetton_address)
+
+        except Exception as exc:
+            logging.exception(
+                "Failed to scan active pool index %s: %s",
+                index,
+                exc
             )
 
-        except Exception as error:
+    # متادیتا را یکجا می‌گیریم تا تعداد درخواست‌ها کمتر شود
+    logging.info(
+        "Fetching metadata for %s jettons...",
+        len(set(jetton_addresses))
+    )
 
-            print(
-                f"Pool {index} error: {type(error).__name__}: {error}"
-            )
+    metadata = {}
 
-    print("\nScan completed.")
-    print("Projects found:", len(projects))
+    try:
+        metadata = get_jetton_metadata_batch(jetton_addresses)
+    except Exception as exc:
+        logging.error("Batch metadata request failed: %s", exc)
+
+    for project in projects:
+        address = project.get("jetton_address")
+        token_data = metadata.get(address, {})
+
+        project["name"] = token_data.get("name", "Unknown")
+        project["symbol"] = token_data.get("symbol", "UNKNOWN")
+        project["description"] = token_data.get("description", "")
+        project["image"] = token_data.get("image", "")
+        project["is_scam"] = token_data.get("is_scam")
+        project["is_nsfw"] = token_data.get("is_nsfw")
+        project["metadata_valid"] = token_data.get("metadata_valid")
+
+    logging.info("Projects found: %s", len(projects))
 
     return projects
 
 
+# =========================
+# REPORT
+# =========================
+
+def print_report(projects):
+    print("\n" + "=" * 65)
+    print("TON INU ACTIVE LAUNCHPAD SCAN REPORT")
+    print("=" * 65)
+
+    status_counts = {}
+
+    for project in projects:
+        status = project.get("status", "unknown")
+        status_counts[status] = status_counts.get(status, 0) + 1
+
+    print("\nSTATUS SUMMARY:")
+    for status, count in sorted(status_counts.items()):
+        print(f"{status}: {count}")
+
+    print("\nPROJECT DETAILS:")
+
+    for project in projects:
+        print("\n" + "-" * 65)
+        print(f"Name: {project['name']}")
+        print(f"Symbol: {project['symbol']}")
+        print(f"Status: {project['status']}")
+        print(f"Pool: {project['pool_address']}")
+        print(f"Jetton: {project['jetton_address']}")
+        print(f"Pool created: {project['pool_created_at']}")
+        print(f"Presale start: {project['presale_start']}")
+        print(f"Presale end: {project['presale_end']}")
+        print(f"Claim start: {project['claim_start']}")
+        print(f"Contributors: {project['contributors']}")
+        print(f"Total contributions: {project['total_contributions']}")
+        print(f"Scam flag: {project['is_scam']}")
+
+    print("\n" + "=" * 65)
+
+    with open(
+        "toninu_launchpads.json",
+        "w",
+        encoding="utf-8"
+    ) as file:
+        json.dump(
+            projects,
+            file,
+            ensure_ascii=False,
+            indent=2
+        )
+
+    print("Saved report: toninu_launchpads.json")
+
+
 if __name__ == "__main__":
+    try:
+        projects = fetch_toninu_launchpads()
+        print_report(projects)
 
-    found = fetch_toninu_launchpads()
-
-    print("\n========== RESULTS ==========")
-
-    for project in found:
-        print(project)
-
-    print("\nTotal projects:", len(found))
+    except Exception as exc:
+        logging.exception("Scanner failed: %s", exc)
+        raise
