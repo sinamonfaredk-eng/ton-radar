@@ -198,58 +198,36 @@ def timestamp_to_iso(timestamp):
     ).isoformat()
 
 
-def fetch_toninu_launchpads():
-    projects = []
-
-    try:
-        root_stack = run_get_method(
-            ROOT_CONTRACT,
-            "get_launchpad_data",
-        )
-
-        total_pools = stack_number(root_stack[0])
-
-        print("TON INU launchpools:", total_pools)
-
-        start_index = max(
-            0, total_pools - MAX_POOLS_PER_SCAN
-        )
-
-        now = int(time.time())
 
         for index in range(total_pools - 1, start_index - 1, -1):
             try:
                 pool_stack = run_get_method(
                     ROOT_CONTRACT,
                     "get_launchpool_data",
-                    [
-                        ["num", str(index)]
-                    ],
+                    [["num", str(index)]]
                 )
 
-              print("DEBUG raw pool stack:", repr(pool_stack[:3]))
+                print("DEBUG raw pool stack:", repr(pool_stack[:3]))
 
-pool_address = stack_address(pool_stack[0])
-created_at = stack_number(pool_stack[2])
+                pool_address = stack_address(pool_stack[0])
+                created_at = stack_number(pool_stack[2])
 
-print("DEBUG parsed pool address:", pool_address)
+                print("DEBUG parsed pool address:", pool_address)
 
-if not pool_address:
-    print("Pool skipped: address could not be decoded")
-    continue
+                if not pool_address:
+                    print("Pool skipped: address could not be decoded")
+                    continue
 
                 jetton_stack = run_get_method(
                     pool_address,
                     "get_jetton_data",
                 )
 
-                jetton_address = stack_address(
-                    jetton_stack[0]
-                )
+                jetton_address = stack_address(jetton_stack[0])
 
-               if not jetton_address:
-    print("Pool skipped: jetton address not decoded:", pool_address)
-    continue
+                if not jetton_address:
+                    print("Pool skipped: jetton address not decoded")
+                    continue
 
                 timeline = run_get_method(
                     pool_address,
@@ -267,26 +245,16 @@ if not pool_address:
 
                 state = stack_number(state_stack[0])
 
-                # 0 = initial, 1 = started,
-                # 2 = finished, 3 = canceled
                 if state in (2, 3):
                     continue
 
-                # Ignore old pools whose presale has ended.
                 if presale_end and presale_end < now:
                     continue
 
-                metadata = get_jetton_metadata(
-                    jetton_address
-                )
+                metadata = get_jetton_metadata(jetton_address)
 
-                project_name = (
-                    metadata.get("name") or "Unknown"
-                )
-
-                symbol = (
-                    metadata.get("symbol") or "UNKNOWN"
-                )
+                project_name = metadata.get("name") or "Unknown"
+                symbol = metadata.get("symbol") or "UNKNOWN"
 
                 if presale_start and presale_start > now:
                     status = "presale_upcoming"
@@ -301,49 +269,28 @@ if not pool_address:
                     "contract_address": jetton_address,
                     "launchpool_address": pool_address,
                     "source": "TON INU Launchpad",
-                    "source_url": (
-                        f"https://tonviewer.com/{pool_address}"
-                    ),
+                    "source_url": f"https://tonviewer.com/{pool_address}",
                     "website": "",
                     "telegram": "",
-                    "description": metadata.get(
-                        "description", ""
-                    ),
+                    "description": metadata.get("description", ""),
                     "status": status,
                     "created_at": created_at,
-                    "created_at_utc": timestamp_to_iso(
-                        created_at
-                    ),
+                    "created_at_utc": timestamp_to_iso(created_at),
                     "presale_start": presale_start,
-                    "presale_start_utc": timestamp_to_iso(
-                        presale_start
-                    ),
+                    "presale_start_utc": timestamp_to_iso(presale_start),
                     "presale_end": presale_end,
-                    "presale_end_utc": timestamp_to_iso(
-                        presale_end
-                    ),
+                    "presale_end_utc": timestamp_to_iso(presale_end),
                     "claim_start": claim_start,
-                    "claim_start_utc": timestamp_to_iso(
-                        claim_start
-                    ),
+                    "claim_start_utc": timestamp_to_iso(claim_start),
                     "risk_flags": [],
                 })
 
-                print(
-                    f"Found: {project_name} ({symbol})"
-                )
-
+                print(f"Found: {project_name} ({symbol})")
                 time.sleep(0.25)
 
             except Exception as error:
-                print(
-                    f"Pool {index} error: {error}"
-                )
+                print(f"Pool {index} error: {error}")
 
-    except Exception as error:
-        print("TON INU scanner error:", error)
-
-    return projects
 
 
 if __name__ == "__main__":
