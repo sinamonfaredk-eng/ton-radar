@@ -184,10 +184,7 @@ def fetch_toninu_launchpads():
                     ROOT_CONTRACT,
                     "get_launchpool_data",
                     [
-                        {
-                            "type": "int",
-                            "value": str(index),
-                        }
+                        ["num", str(index)]
                     ],
                 )
 
