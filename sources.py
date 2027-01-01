@@ -107,10 +107,11 @@ def fetch_toncenter_jettons(limit=100, offset=0):
     return projects
 
 
+
 def normalize_stonfi_asset(asset):
     address = (
-        asset.get("contractAddress")
-        or asset.get("contract_address")
+        asset.get("contract_address")
+        or asset.get("contractAddress")
         or asset.get("address")
     )
 
@@ -119,18 +120,21 @@ def normalize_stonfi_asset(asset):
 
     return {
         "project_name": (
-            asset.get("displayName")
+            asset.get("display_name")
+            or asset.get("displayName")
             or asset.get("name")
             or "Unknown"
         ),
         "token_symbol": asset.get("symbol") or "UNKNOWN",
         "contract_address": address,
-        "website": "",
-        "telegram": "",
+        "website": asset.get("website") or "",
+        "telegram": asset.get("telegram") or "",
         "source": "STON.fi",
         "status": "discovered",
         "risk_flags": [],
         "description": asset.get("description", ""),
+        "decimals": asset.get("decimals"),
+        "source_url": "",
     }
 
 
