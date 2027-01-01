@@ -227,11 +227,16 @@ def fetch_toninu_launchpads():
                     ],
                 )
 
-                pool_address = stack_address(pool_stack[0])
-                created_at = stack_number(pool_stack[2])
+              print("DEBUG raw pool stack:", repr(pool_stack[:3]))
 
-                if not pool_address:
-                    continue
+pool_address = stack_address(pool_stack[0])
+created_at = stack_number(pool_stack[2])
+
+print("DEBUG parsed pool address:", pool_address)
+
+if not pool_address:
+    print("Pool skipped: address could not be decoded")
+    continue
 
                 jetton_stack = run_get_method(
                     pool_address,
