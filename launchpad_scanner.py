@@ -28,6 +28,7 @@ def headers():
     return result
 
 
+
 def run_get_method(address, method, stack=None):
     response = requests.post(
         f"{TONCENTER_API}/runGetMethod",
@@ -43,12 +44,20 @@ def run_get_method(address, method, stack=None):
     response.raise_for_status()
     data = response.json()
 
-    if data.get("exit_code", 0) != 0:
+    if not data.get("ok"):
         raise RuntimeError(
-            f"{method} failed: {data.get('exit_code')}"
+            f"{method} failed: {data.get('error', data)}"
         )
 
-    return data.get("stack", [])
+    result = data.get("result", {})
+
+    if result.get("exit_code") != 0:
+        raise RuntimeError(
+            f"{method} exit code: {result.get('exit_code')}"
+        )
+
+    return result.get("stack", [])
+
 
 
 def stack_value(item):
