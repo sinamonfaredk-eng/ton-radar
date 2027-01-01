@@ -198,6 +198,7 @@ def timestamp_to_iso(timestamp):
 # TON CENTER GET METHOD
 # =========================
 
+
 def run_get_method(address, method, stack=None):
     url = f"{TONCENTER_V2}/runGetMethod"
 
@@ -215,17 +216,35 @@ def run_get_method(address, method, stack=None):
 
     data = response.json()
 
-    if not data.get("ok", True):
+    if not data.get("ok", False):
         raise RuntimeError(
-            f"TON Center returned an error for {method}: {data}"
+            f"TON Center API error for {method}: {data}"
         )
 
-    if "stack" not in data:
+    # در پاسخ TON Center، نتیجه داخل result قرار دارد
+    result = data.get("result", {})
+
+    if not isinstance(result, dict):
+        raise RuntimeError(
+            f"Invalid result structure for {method}: {data}"
+        )
+
+    if result.get("exit_code") != 0:
+        raise RuntimeError(
+            f"Contract method failed: {method}, "
+            f"exit_code={result.get('exit_code')}, "
+            f"response={data}"
+        )
+
+    result_stack = result.get("stack")
+
+    if result_stack is None:
         raise RuntimeError(
             f"No stack returned for {method}: {data}"
         )
 
-    return data["stack"]
+    return result_stack
+
 
 
 # =========================
