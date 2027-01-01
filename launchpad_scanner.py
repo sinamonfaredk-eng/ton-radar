@@ -390,6 +390,38 @@ def get_pool_state(pool_address):
 # METADATA
 # =====================================
 
+
+def to_raw_address(address):
+    if not address:
+        return None
+
+    address = str(address).strip()
+
+    if ":" in address:
+        return address.lower()
+
+    try:
+        decoded = base64.urlsafe_b64decode(
+            address + "=" * (-len(address) % 4)
+        )
+
+        if len(decoded) != 36:
+            return None
+
+        workchain = int.from_bytes(
+            decoded[1:2],
+            byteorder="big",
+            signed=True
+        )
+
+        account_id = decoded[2:34].hex()
+
+        return f"{workchain}:{account_id}".lower()
+
+    except Exception:
+        return None
+
+
 def get_jetton_metadata_batch(jetton_addresses):
 
     addresses = list(dict.fromkeys(
@@ -413,22 +445,24 @@ def get_jetton_metadata_batch(jetton_addresses):
     data = response.json()
 
     if not isinstance(data, dict):
-        raise RuntimeError(
-            "Unexpected metadata response."
-        )
+        raise RuntimeError("Unexpected metadata response.")
+
+    # تبدیل کلیدهای پاسخ به قالب استاندارد raw
+    normalized_data = {}
+
+    for key, value in data.items():
+        raw_key = to_raw_address(key)
+
+        if raw_key:
+            normalized_data[raw_key] = value
 
     result = {}
 
     for address in addresses:
 
-        item = data.get(address)
+        raw_address = to_raw_address(address)
 
-        if item is None:
-            for key, value in data.items():
-
-                if str(key).lower() == address.lower():
-                    item = value
-                    break
+        item = normalized_data.get(raw_address)
 
         if not isinstance(item, dict):
             continue
@@ -447,10 +481,18 @@ def get_jetton_metadata_batch(jetton_addresses):
             "image": token.get("image") or "",
             "is_scam": token.get("is_scam"),
             "is_nsfw": token.get("is_nsfw"),
-            "metadata_valid": token.get("valid")
+            "metadata_valid": token.get("valid"),
+            "is_indexed": item.get("is_indexed")
         }
 
+    logging.info(
+        "Metadata matched: %s/%s",
+        len(result),
+        len(addresses)
+    )
+
     return result
+
 
 
 # =====================================
