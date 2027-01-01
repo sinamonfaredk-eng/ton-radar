@@ -29,34 +29,72 @@ def headers():
 
 
 
+
+_last_api_request = 0
+
+
 def run_get_method(address, method, stack=None):
-    response = requests.post(
-        f"{TONCENTER_API}/runGetMethod",
-        json={
-            "address": address,
-            "method": method,
-            "stack": stack or [],
-        },
-        headers=headers(),
-        timeout=TIMEOUT,
+    global _last_api_request
+
+    for attempt in range(5):
+
+        elapsed = time.monotonic() - _last_api_request
+        wait_time = max(0, 1.3 - elapsed)
+
+        if wait_time:
+            time.sleep(wait_time)
+
+        _last_api_request = time.monotonic()
+
+        response = requests.post(
+            f"{TONCENTER_API}/runGetMethod",
+            json={
+                "address": address,
+                "method": method,
+                "stack": stack or [],
+            },
+            headers=headers(),
+            timeout=TIMEOUT,
+        )
+
+        if response.status_code == 429:
+            retry_after = response.headers.get(
+                "Retry-After"
+            )
+
+            try:
+                delay = float(retry_after)
+            except (TypeError, ValueError):
+                delay = 2 ** (attempt + 1)
+
+            print(
+                f"Rate limited. Waiting {delay} seconds..."
+            )
+
+            time.sleep(delay)
+            continue
+
+        response.raise_for_status()
+        data = response.json()
+
+        if not data.get("ok"):
+            raise RuntimeError(
+                f"{method} failed: {data.get('error', data)}"
+            )
+
+        result = data.get("result", {})
+
+        if result.get("exit_code") != 0:
+            raise RuntimeError(
+                f"{method} exit code: {result.get('exit_code')}"
+            )
+
+        return result.get("stack", [])
+
+    raise RuntimeError(
+        f"{method} failed after 5 attempts due to rate limits"
     )
 
-    response.raise_for_status()
-    data = response.json()
-
-    if not data.get("ok"):
-        raise RuntimeError(
-            f"{method} failed: {data.get('error', data)}"
-        )
-
-    result = data.get("result", {})
-
-    if result.get("exit_code") != 0:
-        raise RuntimeError(
-            f"{method} exit code: {result.get('exit_code')}"
-        )
-
-    return result.get("stack", [])
 
 
 
